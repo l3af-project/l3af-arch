@@ -31,31 +31,20 @@ logsuc() {
     printf "${GREEN}${str}${NC}\n"
 }
 
-# log_has - greps a running l3afd's stdout for a pattern without ever
-# blocking the suite. l3afd's fd/1 is normally a redirected regular file
-# (safe to grep even after close() unlinks it, since the process still
-# holds the inode open), but when l3afd is started without redirection
-# (e.g. the plain, non --ci-build dev flow) fd/1 can be a tty/pipe that
-# would hang `grep -q` forever; `timeout` bounds that.
+# log_has - greps l3afd's stdout for a pattern, bounded so a tty/pipe fd never hangs the suite.
 log_has() {
     pattern=$1
     pid=$2
     timeout 5 grep -qE -- "$pattern" /proc/${pid}/fd/1 2>/dev/null
 }
 
-# log_readable - true if the target l3afd's stdout is something grep-able
-# (a redirected regular file, even one later unlinked by close() - the
-# process still holds the inode open). False for a tty/pipe, e.g. when
-# l3afd was started without redirection (the plain, non --ci-build dev
-# flow), where log_has would otherwise hang/timeout.
+# log_readable - true if l3afd's stdout is grep-able (a redirected file, not a tty/pipe).
 log_readable() {
     [ -r "/proc/$1/fd/1" ]
 }
 
 IP=192.168.15.80
-# traffic_gen provide traffic for give direction testing. Optional $2 is a
-# target IP for the ingress case, defaulting to ibpfbr's address - used by
-# the stale-interface tests to aim traffic at stale0/stale1 instead.
+# traffic_gen - optional $2 overrides the target IP (used by stale-interface tests).
 traffic_gen() {
     local target_ip=${2:-192.168.15.80}
     if [ $1 == "ingress" ]; then
@@ -116,20 +105,14 @@ validate() {
     fi
 }
 
-# rl_datapath_verification - $1 direction, optional $2 target IP. When $2 is
-# given (stale-interface tests, pointed at stale0/stale1), the names.txt gate
-# is skipped (that file only ever describes ibpfbr) and, since a stale-reload
-# recovery starts from a brand-new, freshly-zeroed map, the check requires a
-# strict increase rather than just "changed" - otherwise a new map's lower
-# absolute value relative to the old program's leftover baseline would read
-# as a negative, non-zero delta and falsely pass with no traffic processed.
+# rl_datapath_verification - $1 direction, optional $2 target IP (stale tests). With
+# $2 set, requires a strict increase (fresh map after reload) instead of just "changed".
 rl_datapath_verification() {
     local direction=$1
     local target_ip=${2:-}
     if [ -n "$target_ip" ] || grep -q "ratelimiting" names.txt; then
         if [ -n "$target_ip" ]; then
-            # Give bpfmetrics.go's 1s publish ticker a couple of cycles to
-            # catch up to the just-reloaded program's new map before sampling.
+            # let metrics publish ticker catch up to the reloaded program's map
             sleep 2
         fi
         before_rl_drop_count=$(curl -sS $IP:8898/metrics | grep rl_drop_count_map_0_scalar | tail -1 | awk '{print $NF}')
@@ -155,9 +138,7 @@ rl_datapath_verification() {
     fi
 }
 
-# cl_datapath_verification - see rl_datapath_verification for the optional
-# $2 target-IP / strict-increase rationale (used by the stale ROOT interface
-# test, where connection-limit is chained behind xdp-root).
+# cl_datapath_verification - see rl_datapath_verification for the optional $2 semantics.
 cl_datapath_verification() {
     local direction=$1
     local target_ip=${2:-}
@@ -266,27 +247,13 @@ stale_interface_detection_test() {
     fi
     logsuc "stale interface test: ${iface} attached with ProgID ${initial_progid}"
 
-    # Baseline: prove traffic is actually flowing through the program before
-    # staleness is induced, so a later failure of the post-recovery check is
-    # unambiguous (not just a pre-existing datapath problem).
+    # Baseline before staleness is induced.
     rl_datapath_verification "ingress" "192.168.20.80"
 
-    # Simulate a stale interface attachment WITHOUT tearing down the
-    # program's link: rename the live interface out of the way (its
-    # ifindex, and the already-attached XDP link, stay intact) and create a
-    # brand-new device under the original name "stale0" with a fresh
-    # ifindex. l3afd still believes its program is attached to "stale0",
-    # but net.InterfaceByName("stale0") now resolves to a different
-    # ifindex than the link actually reports - exactly the mismatch
-    # BPF.isAttachedToInterface()/ifindexMatches() is meant to catch. The
-    # next health-check tick (web.ebpf-poll-interval in l3afd.cfg) must
-    # detect this via IsLoaded() and re-attach the program to the new
-    # "stale0" device.
-    #
-    # The IP (192.168.20.80) and the netns-bpf peer (192.168.20.1) both
-    # follow the rename to the old device, so they're explicitly moved onto
-    # the new pair too - otherwise there would be no way to drive traffic at
-    # the new "stale0" afterwards to prove the recovered program works.
+    # Rename the live interface out of the way (link/ifindex stay intact) and
+    # create a fresh device under the old name, so "stale0" now points at a
+    # different ifindex than the link reports - the mismatch isAttachedToInterface()
+    # must detect and recover from. IP/peer move with it so traffic can still be driven.
     ip addr flush dev ${iface}
     ip link set dev ${iface} down
     ip link set dev ${iface} name ${iface}-old
@@ -321,13 +288,7 @@ stale_interface_detection_test() {
         logerr "stale interface detection FAILED: program on ${iface} was not re-attached after ifindex change (still ProgID ${initial_progid})"
         return
     fi
-    # api_runner's close() unlinks l3afd.log after every prior API call, but
-    # l3afd still holds that (now-unlinked) file open as its stdout, so the
-    # full log history is still readable via its /proc fd. Match the
-    # ifindex-mismatch message specifically (isAttachedToInterface in
-    # bpf_unix.go), not the generic "no longer attached" wrapper in
-    # IsLoaded(), which also fires when a link is torn down outright - the
-    # failure mode this rename-based scenario is designed to rule out.
+    # Match the specific ifindex-mismatch log message, not IsLoaded()'s generic one.
     if log_readable "$l3afdID"; then
         if ! log_has "does not match interface ${iface}" "$l3afdID"; then
             rm -f stale_err stale_tmp
@@ -339,17 +300,13 @@ stale_interface_detection_test() {
         logsuc "stale interface detection SUCCESS: ${iface} re-attached, new ProgID ${new_progid} (l3afd stdout not redirected to a file, skipped log assertion)"
     fi
 
-    # The real proof the fix works end-to-end: the recovered program must
-    # actually process traffic again, not just show a new ProgID.
+    # Prove the recovered program actually processes traffic again.
     rl_datapath_verification "ingress" "192.168.20.80"
 
     curl --max-time 120 -v -X POST http://${IP}:7080/l3af/configs/v1/delete \
         -H "Content-Type: application/json" \
         -d "@${payload_dir}/del_stale_payload.json"
-    # Tear down the new pair and restore the original stale0/stale0-peer
-    # pair (renaming back, re-adding the IPs that were flushed above) so the
-    # fixture is left as prep_env.sh created it, in case the suite is ever
-    # re-run against the same VM.
+    # restore the original stale0/stale0-peer pair
     ip link delete ${iface} || true
     ip link set dev ${iface}-old down || true
     ip link set dev ${iface}-old name ${iface} || true
@@ -366,11 +323,7 @@ stale_root_interface_detection_test() {
 
     touch stale_err stale_tmp
 
-    # This test must run while bpf-chaining-enabled: true. Only then does
-    # l3afd create a separate "xdp-root" dispatcher program (SeqID 0) that
-    # owns the real kernel XDP link - chained children (SeqID>0) are reached
-    # via the root's tail-call map, not via their own link, so only the
-    # root's interface attachment can ever go stale.
+    # Requires bpf-chaining-enabled: true - only then does xdp-root exist and own the link.
     curl --max-time 120 -v -X POST http://${IP}:7080/l3af/configs/v1/add \
         -H "Content-Type: application/json" \
         -d "@${payload_dir}/add_stale_root_payload.json"
@@ -396,21 +349,11 @@ stale_root_interface_detection_test() {
     fi
     logsuc "stale root interface test: xdp-root attached to ${iface} with ProgID ${initial_root_progid}"
 
-    # Baseline: prove traffic is actually flowing through both chained
-    # programs (ratelimiting seq_id 1, connection-limit seq_id 2, reached via
-    # xdp-root's tail call) before staleness is induced, so a later failure
-    # of the post-recovery checks is unambiguous.
+    # Baseline before staleness is induced.
     rl_datapath_verification "ingress" "192.168.21.80"
     cl_datapath_verification "ingress" "192.168.21.80"
 
-    # Same rename trick as stale_interface_detection_test: the live
-    # interface (and its still-valid XDP link) is renamed out of the way,
-    # and a brand-new device takes over the original name with a fresh
-    # ifindex, so "${iface}" now resolves to a different ifindex than the
-    # root program's link actually reports. The IP and the netns-bpf peer
-    # both follow the rename, so they're moved onto the new pair too -
-    # otherwise there'd be no way to drive traffic at the recovered root
-    # afterwards.
+    # Same rename trick as stale_interface_detection_test, applied to the root's interface.
     ip addr flush dev ${iface}
     ip link set dev ${iface} down
     ip link set dev ${iface} name ${iface}-old
@@ -460,9 +403,7 @@ stale_root_interface_detection_test() {
         logsuc "stale root interface detection: l3afd stdout not redirected to a file, skipped log assertions for ${iface}"
     fi
 
-    # The chained children are never individually relinked - only the
-    # reloaded root's tail-call map entries are repointed at them - so
-    # confirm both are still present and running after the root reload.
+    # Confirm both children are still present and running after the root reload.
     child_progid=$(curl -sS http://${IP}:8899/bpfs/${iface} | jq '[.[] | select(.Program.name=="ratelimiting")][0].ProgID' || true)
     if [ -z "$child_progid" ] || [ "$child_progid" == "null" ]; then
         rm -f stale_err stale_tmp
@@ -493,9 +434,7 @@ stale_root_interface_detection_test() {
 
     logsuc "stale root interface detection SUCCESS: xdp-root on ${iface} reloaded and relinked, new ProgID ${new_root_progid}, children ${child_progid}/${cl_child_progid} still running"
 
-    # The real proof the root-reload fix works end-to-end: traffic must
-    # actually tail-call through to both chained programs again, not just
-    # show a new root ProgID.
+    # Prove traffic tail-calls through to both chained programs again.
     rl_datapath_verification "ingress" "192.168.21.80"
     cl_datapath_verification "ingress" "192.168.21.80"
 
@@ -509,6 +448,131 @@ stale_root_interface_detection_test() {
     ip link set dev ${iface} up || true
     ip netns exec bpf ip addr add 192.168.21.1/24 dev ${iface}-peer || true
     ip netns exec bpf ip link set ${iface}-peer up || true
+    rm -f stale_err stale_tmp
+}
+
+# chain_relink_after_ratelimiting_removal_test: externally deletes xdp-root's
+# tail-call entry for ratelimiting, confirms that breaks the datapath, then
+# drives l3afd's config-driven relink (delete+re-add) and confirms recovery.
+# Not spontaneous self-healing - pMonitorWorker never checks tail-call wiring
+# for chained children - this exercises the config-reapply recovery path instead.
+chain_relink_after_ratelimiting_removal_test() {
+    local iface="stale1"
+    local payload_dir="/root/l3af-arch/dev_environment/e2e_test"
+    local root_map_pin="/sys/fs/bpf/${iface}/xdp-root/latest/xdp_root_array"
+
+    touch stale_err stale_tmp
+
+    # fresh chain; the previous test already tore its instance down
+    curl --max-time 120 -v -X POST http://${IP}:7080/l3af/configs/v1/add \
+        -H "Content-Type: application/json" \
+        -d "@${payload_dir}/add_stale_root_payload.json"
+    if [ $? -ne 0 ]; then
+        rm -f stale_err stale_tmp
+        logerr "chain relink test: curl request to the add API failed"
+        return
+    fi
+    sleep 5
+
+    root_progid=$(curl -sS http://${IP}:8899/bpfs/${iface} | jq '[.[] | select(.Program.name=="xdp-root")][0].ProgID' || true)
+    rl_progid=$(curl -sS http://${IP}:8899/bpfs/${iface} | jq '[.[] | select(.Program.name=="ratelimiting")][0].ProgID' || true)
+    cl_progid=$(curl -sS http://${IP}:8899/bpfs/${iface} | jq '[.[] | select(.Program.name=="connection-limit")][0].ProgID' || true)
+    if [ -z "$root_progid" ] || [ "$root_progid" == "null" ] || \
+       [ -z "$rl_progid" ] || [ "$rl_progid" == "null" ] || \
+       [ -z "$cl_progid" ] || [ "$cl_progid" == "null" ]; then
+        rm -f stale_err stale_tmp
+        logerr "chain relink test: chain failed to attach to ${iface} (root=${root_progid} rl=${rl_progid} cl=${cl_progid})"
+        return
+    fi
+    logsuc "chain relink test: chain attached to ${iface} (root=${root_progid} rl=${rl_progid} cl=${cl_progid})"
+
+    # Baseline before tampering.
+    rl_datapath_verification "ingress" "192.168.21.80"
+    cl_datapath_verification "ingress" "192.168.21.80"
+
+    # externally sever root's tail-call entry into ratelimiting (program itself untouched)
+    if ! bpftool map delete pinned ${root_map_pin} key 0 0 0 0; then
+        rm -f stale_err stale_tmp
+        logerr "chain relink test: failed to delete key 0 from root's tail-call map ${root_map_pin}"
+        return
+    fi
+    logsuc "chain relink test: externally deleted xdp-root's tail-call entry at ${root_map_pin}"
+
+    # confirm the tamper actually broke the datapath (bounded flat-count check, not a retry loop)
+    before_break_rl_recv=$(curl -sS $IP:8898/metrics | grep rl_recv_count_map_0_scalar | tail -1 | awk '{print $NF}')
+    before_break_rl_recv=${before_break_rl_recv:-0}
+    for i in {1..15}; do
+        traffic_gen "ingress" "192.168.21.80"
+        sleep 1
+    done
+    after_break_rl_recv=$(curl -sS $IP:8898/metrics | grep rl_recv_count_map_0_scalar | tail -1 | awk '{print $NF}')
+    after_break_rl_recv=${after_break_rl_recv:-0}
+    if [[ $((after_break_rl_recv - before_break_rl_recv)) -ne 0 ]]; then
+        rm -f stale_err stale_tmp
+        logerr "chain relink test FAILED: ratelimiting still received traffic (recv count ${before_break_rl_recv} -> ${after_break_rl_recv}) after its tail-call entry was deleted; tamper did not take effect"
+        return
+    fi
+    logsuc "chain relink test: confirmed datapath is broken (ratelimiting recv count flat at ${after_break_rl_recv})"
+
+    # trigger the config-driven relink: delete then re-add ratelimiting
+    curl --max-time 120 -v -X POST http://${IP}:7080/l3af/configs/v1/delete \
+        -H "Content-Type: application/json" \
+        -d "@${payload_dir}/del_stale_rl_payload.json"
+    if [ $? -ne 0 ]; then
+        rm -f stale_err stale_tmp
+        logerr "chain relink test: curl request to delete ratelimiting failed"
+        return
+    fi
+    sleep 2
+
+    curl --max-time 120 -v -X POST http://${IP}:7080/l3af/configs/v1/add \
+        -H "Content-Type: application/json" \
+        -d "@${payload_dir}/add_stale_rl_payload.json"
+    if [ $? -ne 0 ]; then
+        rm -f stale_err stale_tmp
+        logerr "chain relink test: curl request to re-add ratelimiting failed"
+        return
+    fi
+    sleep 5
+
+    new_rl_progid=$(curl -sS http://${IP}:8899/bpfs/${iface} | jq '[.[] | select(.Program.name=="ratelimiting")][0].ProgID' || true)
+    if [ -z "$new_rl_progid" ] || [ "$new_rl_progid" == "null" ]; then
+        rm -f stale_err stale_tmp
+        logerr "chain relink test FAILED: ratelimiting did not come back on ${iface} after delete+re-add"
+        return
+    fi
+    bpftool prog show id $new_rl_progid >stale_tmp 2>stale_err
+    if [ ! -s stale_tmp ]; then
+        cat stale_err
+        rm -f stale_err stale_tmp
+        logerr "chain relink test FAILED: re-added ratelimiting ProgID ${new_rl_progid} is not running"
+        return
+    fi
+
+    # confirm connection-limit wasn't knocked over by the relink
+    still_cl_progid=$(curl -sS http://${IP}:8899/bpfs/${iface} | jq '[.[] | select(.Program.name=="connection-limit")][0].ProgID' || true)
+    if [ -z "$still_cl_progid" ] || [ "$still_cl_progid" == "null" ]; then
+        rm -f stale_err stale_tmp
+        logerr "chain relink test FAILED: connection-limit missing from ${iface} after ratelimiting delete+re-add"
+        return
+    fi
+    bpftool prog show id $still_cl_progid >stale_tmp 2>stale_err
+    if [ ! -s stale_tmp ]; then
+        cat stale_err
+        rm -f stale_err stale_tmp
+        logerr "chain relink test FAILED: connection-limit ProgID ${still_cl_progid} is not running after ratelimiting delete+re-add"
+        return
+    fi
+
+    logsuc "chain relink test SUCCESS: ratelimiting re-added with ProgID ${new_rl_progid}, connection-limit still running with ProgID ${still_cl_progid}"
+
+    # prove traffic flows end-to-end through the re-linked chain
+    rl_datapath_verification "ingress" "192.168.21.80"
+    cl_datapath_verification "ingress" "192.168.21.80"
+
+    curl --max-time 120 -v -X POST http://${IP}:7080/l3af/configs/v1/delete \
+        -H "Content-Type: application/json" \
+        -d "@${payload_dir}/del_stale_root_payload.json"
     rm -f stale_err stale_tmp
 }
 
@@ -557,9 +621,11 @@ sleep 2
 api_runner "delete" "del_payload.json" "exp_output_nil.json"
 
 echo "stale root interface detection"
-# Must run here, in the with-chaining phase: xdp-root only exists, and only
-# owns a real kernel XDP link, when bpf-chaining-enabled: true.
+# requires with-chaining phase: xdp-root only exists then
 stale_root_interface_detection_test
+
+echo "chain relink after externally-deleted tail-call entry"
+chain_relink_after_ratelimiting_removal_test
 
 l3afdID=$(pgrep l3afd)
 kill -2 $l3afdID
@@ -583,11 +649,7 @@ sleep 2
 api_runner "delete" "del_tm_payload.json" "exp_output_nil.json"
 
 echo "stale interface detection"
-# Must run here, in the no-chaining phase: b.Link (and therefore
-# isAttachedToInterface's ifindex check) is only populated by the
-# non-chained LoadXDPAttachProgram path. With chaining enabled the
-# program is tail-called via the root prog's map and this check
-# short-circuits, making the test vacuous.
+# requires no-chaining phase: isAttachedToInterface's ifindex check needs the program's own link
 stale_interface_detection_test
 
 l3afdID=$(pgrep l3afd)
@@ -601,10 +663,7 @@ echo "Threshold             : $TESTCOVERAGE_THRESHOLD %"
 
 cd /root/l3afd
 EXCLUDE_DIRS="docs|mocks|models|config|pidfile|routes|stats|utils"
-# Race check runs standalone (no -cover): -race forces "atomic" coverage
-# counter mode, which clashes with the "set" mode counters recorded by the
-# running l3afd binary in /root/coverdata/int, and covdata merge cannot mix
-# the two modes.
+# race check runs standalone: -race's "atomic" counters can't merge with the "set" mode ones
 /usr/local/go/bin/go test -race $(go list ./... | grep -Ev "${EXCLUDE_DIRS}")
 /usr/local/go/bin/go test -cover $(go list ./... | grep -Ev "${EXCLUDE_DIRS}") -args -test.gocoverdir="/root/coverdata/unit"
 /usr/local/go/bin/go tool covdata merge -i=/root/coverdata/int,/root/coverdata/unit -o /root/coverdata/combined
