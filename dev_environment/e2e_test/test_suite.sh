@@ -271,8 +271,9 @@ stale_interface_detection_test() {
     new_progid=""
     for i in {1..100}; do
         candidate=$(curl -sS http://${IP}:8899/bpfs/${iface} | jq ".[0].ProgID" 2>/dev/null || true)
-        if [ -n "$candidate" ] && [ "$candidate" != "null" ] && [ "$candidate" != "$initial_progid" ]; then
-            bpftool prog show id $candidate >stale_tmp 2>stale_err
+        # ProgID is transiently 0 while l3afd stops/restarts the program; wait for a real ID.
+        if [[ "$candidate" =~ ^[0-9]+$ ]] && [ "$candidate" -gt 0 ] && [ "$candidate" != "$initial_progid" ]; then
+            bpftool prog show id $candidate >stale_tmp 2>stale_err || true
             if [ -s stale_tmp ]; then
                 new_progid=$candidate
                 break
@@ -371,8 +372,9 @@ stale_root_interface_detection_test() {
     new_root_progid=""
     for i in {1..100}; do
         candidate=$(curl -sS http://${IP}:8899/bpfs/${iface} | jq '[.[] | select(.Program.name=="xdp-root")][0].ProgID' 2>/dev/null || true)
-        if [ -n "$candidate" ] && [ "$candidate" != "null" ] && [ "$candidate" != "$initial_root_progid" ]; then
-            bpftool prog show id $candidate >stale_tmp 2>stale_err
+        # ProgID is transiently 0 while l3afd stops/restarts the program; wait for a real ID.
+        if [[ "$candidate" =~ ^[0-9]+$ ]] && [ "$candidate" -gt 0 ] && [ "$candidate" != "$initial_root_progid" ]; then
+            bpftool prog show id $candidate >stale_tmp 2>stale_err || true
             if [ -s stale_tmp ]; then
                 new_root_progid=$candidate
                 break
