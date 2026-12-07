@@ -500,6 +500,10 @@ chain_relink_after_ratelimiting_removal_test() {
     fi
     logsuc "chain relink test: externally deleted xdp-root's tail-call entry at ${root_map_pin}"
 
+    # let the metrics exporter catch up with pre-tamper traffic, otherwise the stale
+    # baseline makes the flat-count check below report a false increase
+    sleep 10
+
     # confirm the tamper actually broke the datapath (bounded flat-count check, not a retry loop)
     before_break_rl_recv=$(curl -sS $IP:8898/metrics | grep rl_recv_count_map_0_scalar | tail -1 | awk '{print $NF}')
     before_break_rl_recv=${before_break_rl_recv:-0}
