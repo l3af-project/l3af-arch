@@ -38,3 +38,13 @@ ip link set stale1 up
 ip link set stale1-peer netns bpf
 ip netns exec bpf ip addr add 192.168.21.1/24 dev stale1-peer
 ip netns exec bpf ip link set stale1-peer up
+
+# Disposable veth pair used by the "stale TC ROOT program interface" e2e test
+# (with chaining enabled, tc-root + ipfix-flow-exporter on ingress and egress).
+# Separate from stale0/stale1 so every stale-interface test owns its fixture.
+ip link add stale2 type veth peer name stale2-peer
+ip addr add 192.168.22.80/24 dev stale2
+ip link set stale2 up
+ip link set stale2-peer netns bpf
+ip netns exec bpf ip addr add 192.168.22.1/24 dev stale2-peer
+ip netns exec bpf ip link set stale2-peer up

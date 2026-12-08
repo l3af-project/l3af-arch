@@ -44,13 +44,15 @@ log_readable() {
 }
 
 IP=192.168.15.80
-# traffic_gen - optional $2 overrides the target IP (used by stale-interface tests).
+# traffic_gen - optional $2 overrides the ingress target IP and optional $3 the
+# egress target IP, i.e. the netns peer (used by stale-interface tests).
 traffic_gen() {
     local target_ip=${2:-192.168.15.80}
+    local egress_ip=${3:-192.168.15.1}
     if [ $1 == "ingress" ]; then
         ip netns exec bpf bash -c "hey -n 2000 -c 200 http://${target_ip}:8080" >/dev/null
     elif [ $1 == "egress" ]; then
-        hey -n 2000 -c 200 http://192.168.15.1:8080 >/dev/null
+        hey -n 2000 -c 200 http://${egress_ip}:8080 >/dev/null
     else
         echo "Provide valid direction"
         exit 1
@@ -169,24 +171,35 @@ cl_datapath_verification() {
     fi
 }
 
+# ipfix_datapath_verification - $1 direction. Optional $2 interface, $3 ingress
+# target IP and $4 egress (netns peer) IP for the stale TC tests; when $2 is set
+# the names.txt/map_names.txt gate is bypassed and capture runs on that interface.
 ipfix_datapath_verification() {
-    mapname="ipfix_$1_jmp_table"
-    if grep -q "ipfix-flow-exporter" names.txt && grep -q $mapname map_names.txt; then
+    local direction=$1
+    local capture_iface=${2:-ibpfbr}
+    local target_ip=${3:-}
+    local egress_ip=${4:-}
+    mapname="ipfix_${direction}_jmp_table"
+    if [ -n "${2:-}" ] || (grep -q "ipfix-flow-exporter" names.txt && grep -q $mapname map_names.txt); then
         touch first first_err second second_err
-        tcpdump -i ibpfbr port 8080 -c 2 >first 2>first_err &
+        tcpdump -i ${capture_iface} port 8080 -c 2 >first 2>first_err &
+        local tcpdump_pid1=$!
         tcpdump -i lo port 49280 -c 2 >second 2>second_err &
+        local tcpdump_pid2=$!
         sleep 4
-        traffic_gen $1
+        traffic_gen "$direction" "$target_ip" "$egress_ip"
         for i in {1..100}; do
             if [[ $(cat first | wc -l) -gt 0 ]] && [[ $(cat second | wc -l) -gt 0 ]]; then
-                logsuc "ipfix-flow-exporter ($1) collector is receiving packets"
+                logsuc "ipfix-flow-exporter (${direction}) collector is receiving packets"
+                kill $tcpdump_pid1 $tcpdump_pid2 2>/dev/null || true
                 rm first second first_err second_err
                 return
             fi
             sleep 1
         done
+        kill $tcpdump_pid1 $tcpdump_pid2 2>/dev/null || true
         rm first second first_err second_err
-        logerr "ipfix-flow-exporter ($1) collector not receiving packets"
+        logerr "ipfix-flow-exporter (${direction}) collector not receiving packets"
     fi
 }
 
@@ -582,6 +595,168 @@ chain_relink_after_ratelimiting_removal_test() {
     rm -f stale_err stale_tmp
 }
 
+# stale_fail - clean up the stale-test temp files, then fail the suite.
+stale_fail() {
+    rm -f stale_err stale_tmp
+    logerr "$1"
+}
+
+# prog_is_live - true if bpftool can show program id $1.
+prog_is_live() {
+    bpftool prog show id "$1" >stale_tmp 2>stale_err || true
+    [ -s stale_tmp ]
+}
+
+# tc_prog_id - prints the ProgID of the program named $2 whose next-prog map is
+# $3 on interface $1 ("null" if absent). tc-root and ipfix-flow-exporter exist
+# once per direction under the same name, so the map name tells them apart.
+tc_prog_id() {
+    curl -sS http://${IP}:8899/bpfs/$1 | jq --arg n "$2" --arg m "$3" '[.[] | select(.Program.name==$n and .Program.map_name==$m)][0].ProgID' 2>/dev/null || true
+}
+
+# stale_tc_root_interface_detection_test: TC counterpart of
+# stale_root_interface_detection_test. With chaining enabled, tc-root owns the TC
+# attachment in each direction and ipfix-flow-exporter is chained behind it. After
+# the interface is replaced under the same name, both tc-root programs must be
+# reloaded and relinked, the ipfix children must survive, and IPFIX records must
+# flow again in both directions.
+stale_tc_root_interface_detection_test() {
+    local iface="stale2"
+    local host_ip="192.168.22.80"
+    local peer_ip="192.168.22.1"
+    local payload_dir="/root/l3af-arch/dev_environment/e2e_test"
+    local root_ing_map="tc_ingress_root_array"
+    local root_egr_map="tc_egress_root_array"
+    local ipfix_ing_map="ipfix_ingress_jmp_table"
+    local ipfix_egr_map="ipfix_egress_jmp_table"
+
+    touch stale_err stale_tmp
+
+    # Requires bpf-chaining-enabled: true - only then do the tc-root programs exist.
+    curl --max-time 120 -v -X POST http://${IP}:7080/l3af/configs/v1/add \
+        -H "Content-Type: application/json" \
+        -d "@${payload_dir}/add_stale_tc_payload.json"
+    if [ $? -ne 0 ]; then
+        stale_fail "stale TC root interface test: curl request to the add API failed"
+        return
+    fi
+    sleep 5
+
+    local initial_root_ing initial_root_egr
+    initial_root_ing=$(tc_prog_id ${iface} tc-root ${root_ing_map})
+    initial_root_egr=$(tc_prog_id ${iface} tc-root ${root_egr_map})
+    for id in "$initial_root_ing" "$initial_root_egr"; do
+        if [ -z "$id" ] || [ "$id" == "null" ]; then
+            stale_fail "stale TC root interface test: tc-root failed to attach to ${iface} (ingress=${initial_root_ing} egress=${initial_root_egr})"
+            return
+        fi
+        if ! prog_is_live "$id"; then
+            cat stale_err
+            stale_fail "stale TC root interface test: initial tc-root ProgID ${id} is not running"
+            return
+        fi
+    done
+    logsuc "stale TC root interface test: tc-root attached to ${iface}, ProgIDs ingress=${initial_root_ing} egress=${initial_root_egr}"
+
+    # Baseline before staleness is induced.
+    ipfix_datapath_verification "ingress" "${iface}" "${host_ip}" "${peer_ip}"
+    ipfix_datapath_verification "egress" "${iface}" "${host_ip}" "${peer_ip}"
+
+    # Same rename trick as the XDP stale tests: the name stays, the ifindex changes.
+    ip addr flush dev ${iface}
+    ip link set dev ${iface} down
+    ip link set dev ${iface} name ${iface}-old
+    ip link set dev ${iface}-old up
+    ip netns exec bpf ip addr flush dev ${iface}-peer || true
+    ip netns exec bpf ip link set ${iface}-peer down || true
+
+    ip link add ${iface} type veth peer name ${iface}-new-peer
+    ip addr add ${host_ip}/24 dev ${iface}
+    ip link set ${iface} up
+    ip link set ${iface}-new-peer netns bpf
+    ip netns exec bpf ip addr add ${peer_ip}/24 dev ${iface}-new-peer
+    ip netns exec bpf ip link set ${iface}-new-peer up
+
+    # Wait for BOTH tc-root programs (each direction has its own monitor worker) to
+    # be reloaded. ProgID is transiently 0 mid-reload; wait for a real, live, new ID.
+    local new_root_ing="" new_root_egr="" candidate
+    for i in {1..100}; do
+        if [ -z "$new_root_ing" ]; then
+            candidate=$(tc_prog_id ${iface} tc-root ${root_ing_map})
+            if [[ "$candidate" =~ ^[0-9]+$ ]] && [ "$candidate" -gt 0 ] && [ "$candidate" != "$initial_root_ing" ] && prog_is_live "$candidate"; then
+                new_root_ing=$candidate
+            fi
+        fi
+        if [ -z "$new_root_egr" ]; then
+            candidate=$(tc_prog_id ${iface} tc-root ${root_egr_map})
+            if [[ "$candidate" =~ ^[0-9]+$ ]] && [ "$candidate" -gt 0 ] && [ "$candidate" != "$initial_root_egr" ] && prog_is_live "$candidate"; then
+                new_root_egr=$candidate
+            fi
+        fi
+        if [ -n "$new_root_ing" ] && [ -n "$new_root_egr" ]; then
+            break
+        fi
+        sleep 1
+    done
+
+    local l3afdID
+    l3afdID=$(pgrep l3afd | head -1)
+    if [ -z "$new_root_ing" ] || [ -z "$new_root_egr" ]; then
+        timeout 5 grep -E "pMonitorWorker|does not match interface|reload/relink failed|reloaded and relinked" /proc/${l3afdID}/fd/1 2>/dev/null | tail -20 || true
+        stale_fail "stale TC root interface detection FAILED: tc-root on ${iface} was not reloaded after ifindex change (ingress ${initial_root_ing} -> '${new_root_ing}', egress ${initial_root_egr} -> '${new_root_egr}')"
+        return
+    fi
+
+    if log_readable "$l3afdID"; then
+        if ! log_has "does not match interface ${iface}" "$l3afdID"; then
+            stale_fail "stale TC root interface detection FAILED: tc-root ProgIDs changed, but l3afd never logged the ifindex-mismatch warning for ${iface}"
+            return
+        fi
+        for dir in ingress egress; do
+            if ! log_has "root BPF program tc-root on iface ${iface} direction ${dir} reloaded and relinked" "$l3afdID"; then
+                stale_fail "stale TC root interface detection FAILED: l3afd never logged the tc-root reload-and-relink success message for ${iface} (${dir})"
+                return
+            fi
+        done
+    else
+        logsuc "stale TC root interface detection: l3afd stdout not redirected to a file, skipped log assertions for ${iface}"
+    fi
+
+    # Both chained ipfix children must still be present and running after the root reload.
+    local ipfix_ing ipfix_egr
+    ipfix_ing=$(tc_prog_id ${iface} ipfix-flow-exporter ${ipfix_ing_map})
+    ipfix_egr=$(tc_prog_id ${iface} ipfix-flow-exporter ${ipfix_egr_map})
+    for id in "$ipfix_ing" "$ipfix_egr"; do
+        if [ -z "$id" ] || [ "$id" == "null" ]; then
+            stale_fail "stale TC root interface detection FAILED: ipfix-flow-exporter child missing from ${iface} after root reload (ingress=${ipfix_ing} egress=${ipfix_egr})"
+            return
+        fi
+        if ! prog_is_live "$id"; then
+            cat stale_err
+            stale_fail "stale TC root interface detection FAILED: ipfix-flow-exporter child ProgID ${id} is not running after root reload"
+            return
+        fi
+    done
+
+    logsuc "stale TC root interface detection SUCCESS: tc-root on ${iface} reloaded and relinked, new ProgIDs ingress=${new_root_ing} egress=${new_root_egr}, ipfix children ${ipfix_ing}/${ipfix_egr} still running"
+
+    # Prove packets tail-call through the reloaded roots to ipfix in both directions.
+    ipfix_datapath_verification "ingress" "${iface}" "${host_ip}" "${peer_ip}"
+    ipfix_datapath_verification "egress" "${iface}" "${host_ip}" "${peer_ip}"
+
+    curl --max-time 120 -v -X POST http://${IP}:7080/l3af/configs/v1/delete \
+        -H "Content-Type: application/json" \
+        -d "@${payload_dir}/del_stale_tc_payload.json"
+    ip link delete ${iface} || true
+    ip link set dev ${iface}-old down || true
+    ip link set dev ${iface}-old name ${iface} || true
+    ip addr add ${host_ip}/24 dev ${iface} || true
+    ip link set dev ${iface} up || true
+    ip netns exec bpf ip addr add ${peer_ip}/24 dev ${iface}-peer || true
+    ip netns exec bpf ip link set ${iface}-peer up || true
+    rm -f stale_err stale_tmp
+}
+
 api_runner() {
     api_name=$1
     payload="/root/l3af-arch/dev_environment/e2e_test/$2"
@@ -632,6 +807,10 @@ stale_root_interface_detection_test
 
 echo "chain relink after externally-deleted tail-call entry"
 chain_relink_after_ratelimiting_removal_test
+
+echo "stale TC root interface detection"
+# requires with-chaining phase: tc-root only exists then
+stale_tc_root_interface_detection_test
 
 l3afdID=$(pgrep l3afd)
 kill -2 $l3afdID
