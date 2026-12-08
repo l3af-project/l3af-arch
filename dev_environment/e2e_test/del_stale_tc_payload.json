@@ -1,0 +1,15 @@
+[
+    {
+        "host_name": "l3af-test-host",
+        "iface": "stale2",
+	"ipv4_address": "192.168.22.80",
+        "bpf_programs": {
+            "tc_ingress": [
+                "ipfix-flow-exporter"
+            ],
+            "tc_egress": [
+                "ipfix-flow-exporter"
+            ]
+        }
+    }
+]
